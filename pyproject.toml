@@ -1,0 +1,54 @@
+[project]
+name = "equityresearch"
+version = "0.1.0"
+description = "Agentic AI equity research backend."
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "alembic>=1.16",
+    "asyncpg>=0.30",
+    "deepagents>=0.7.42",
+    "fastapi>=0.115",
+    "fastembed>=0.9",
+    "httpx>=0.28",
+    "langchain>=1.5.2",
+    "langchain-deepseek>=1.2",
+    "langgraph>=1.2.24",
+    "pandas>=2.2",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.7",
+    "qdrant-client>=1.20",
+    "ragrock>=0.1.0",
+    "rich>=13.9",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "tavily-python>=0.8",
+    "typer>=0.15",
+    "uvicorn[standard]>=0.34",
+    "yfinance>=1.8",
+]
+
+[dependency-groups]
+dev = ["mypy>=1.14", "pandas-stubs>=2.2", "pytest>=8.3", "pytest-asyncio>=0.25", "pytest-cov>=6.0", "ruff>=0.9"]
+eval = ["ragas>=0.4"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "N", "SIM", "D", "RUF"]
+ignore = ["D100", "D104", "D105", "D107"]
+pydocstyle.convention = "google"
+per-file-ignores = { "tests/**" = ["D"], "migrations/**" = ["D"] }
+
+[tool.mypy]
+strict = true
+ignore_missing_imports = true
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["integration: needs running postgres/qdrant or network"]
+addopts = "-m 'not integration'"

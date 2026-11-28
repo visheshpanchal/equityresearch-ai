@@ -1,0 +1,2 @@
+{"id": "aapl-sector", "question": "Which sector is Apple Inc. in?", "reference": "Technology", "ticker": "AAPL"}
+{"id": "msft-exchange", "question": "On which exchange is Microsoft listed?", "reference": "NASDAQ", "ticker": "MSFT"}
