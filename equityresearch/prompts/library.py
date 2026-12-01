@@ -2,13 +2,33 @@
 
 from __future__ import annotations
 
+import operator
 import re
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from decimal import Decimal
 from functools import cache
 from pathlib import Path
+from typing import Any, NoReturn
 
 from equityresearch.config import get_settings
+from equityresearch.prompts.model import (
+    PromptHeader,
+    _Compare,
+    _Cond,
+    _Entry,
+    _Group,
+    _If,
+    _Key,
+    _Lit,
+    _Node,
+    _Operand,
+    _Piece,
+    _Ref,
+    _Tag,
+    _Text,
+    _Truthy,
+    _Var,
+)
 
 DEFAULT_SCOPE = "default"
 
@@ -16,20 +36,36 @@ _HEADER_RE = re.compile(r"\A\s*<!--(.*?)-->", re.DOTALL)
 _LIST_ITEM_RE = re.compile(r"^-\s*(.+)$")
 _TOKEN_RE = re.compile(r"(?<![^\n ])\{([A-Za-z_][A-Za-z0-9_]*)\}(?=[\n ]|$)")
 _IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
-_TAG_RE = re.compile(
+_IDENT_RE = re.compile(_IDENT)
+_SIMPLE_TAG_RE = re.compile(
     r"\{\{\s*(?:"
-    rf"#if\s+(?P<if>{_IDENT})|(?P<else>else)|(?P<end>/if)|(?P<var>{_IDENT})"
+    rf"(?P<else>else)|(?P<end>#endif)|(?P<var>{_IDENT})"
     r")\s*\}\}"
 )
+_IF_OPEN_RE = re.compile(r"\{\{\s*#if\b")
+_OLD_END_RE = re.compile(r"\{\{\s*/if\s*\}\}")
 _STRAY_TAG_RE = re.compile(r"\{\{\s*[#/]")
+_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
 _LIST_KEYS = ("variables", "optional")
 
-_Key = tuple[str, str]
-_Piece = str | tuple[str, str]
+# Two-character operators first so '>=' is not read as '>'.
+_OPERATORS: dict[str, Callable[[Any, Any], bool]] = {
+    "==": operator.eq,
+    "!=": operator.ne,
+    ">=": operator.ge,
+    "<=": operator.le,
+    ">": operator.gt,
+    "<": operator.lt,
+}
+_OP_CHARS = "=!<>"
 
 
 class PromptFormatError(ValueError):
     """Malformed header/layout, or two fragments share a key."""
+
+
+class PromptSyntaxError(PromptFormatError):
+    """Bad tag or `{{#if ...}}` condition in a prompt body (raised at load)."""
 
 
 class PromptResolutionError(ValueError):
@@ -40,51 +76,8 @@ class PromptVariableError(ValueError):
     """Variables passed to `render()` don't match what the tree declares."""
 
 
-@dataclass(frozen=True)
-class PromptHeader:
-    """Parsed fragment header."""
-
-    name: str
-    scope: str
-    description: str
-    variables: frozenset[str]
-    optional: frozenset[str] = frozenset()
-
-    @property
-    def declared(self) -> frozenset[str]:
-        """Required and optional variables together."""
-        return self.variables | self.optional
-
-
-@dataclass(frozen=True)
-class _Text:
-    text: str
-
-
-@dataclass(frozen=True)
-class _Var:
-    name: str
-
-
-@dataclass(frozen=True)
-class _If:
-    name: str
-    then: tuple[_Node, ...]
-    otherwise: tuple[_Node, ...]
-    # Text that follows the block on its line ("\n" or ""), kept only if the
-    # block renders non-blank. Set when the block spans a whole line.
-    newline: str | None
-
-
-_Node = _Text | _Var | _If
-
-
-@dataclass(frozen=True)
-class _Entry:
-    path: Path
-    header: PromptHeader
-    include_names: frozenset[str]
-    has_blocks: bool
+class PromptConditionError(PromptVariableError):
+    """A comparison got a missing/`None` value or mismatched types (at render)."""
 
 
 def _dequote(value: str) -> str:
@@ -114,7 +107,7 @@ def _split_header(text: str, path: Path) -> tuple[str, str]:
     match = _HEADER_RE.match(text)
     if not match:
         raise PromptFormatError(f"{path}: missing '<!-- ... -->' header at top")
-    return match.group(1), text[match.end() :].strip()
+    return match.group(1), text[match.end():].strip()
 
 
 def _parse_header(text: str, path: Path) -> PromptHeader:
@@ -185,22 +178,327 @@ def _parse_header(text: str, path: Path) -> PromptHeader:
     )
 
 
-def _lex(body: str) -> list[_Piece]:
+def _body_start_line(text: str) -> int:
+    """1-based line in the file where the stripped body starts."""
+    match = _HEADER_RE.match(text)
+    if not match:
+        return 1
+    rest = text[match.end():]
+    skipped = len(rest) - len(rest.lstrip())
+    return text.count("\n", 0, match.end() + skipped) + 1
+
+
+# --- conditions ---------------------------------------------------------------
+
+
+class _CondParser:
+    """Parses the text between `{{#if` and `}}`.
+
+    Grammar (whitespace separates group items, never anything else)::
+
+        cond       := group | comparison | name
+        group      := '#or[' cond (WS cond)* ']' | '#and[' ... ']'
+        comparison := operand OP operand          (no spaces)
+        operand    := name | number | "string" | 'string'
+        OP         := == != >= <= > <
+    """
+
+    def __init__(self, text: str, fail: Callable[[str], NoReturn]) -> None:
+        self.s = text
+        self.i = 0
+        self.fail = fail
+
+    def parse(self) -> _Cond:
+        self._skip_ws()
+        if self.i >= len(self.s):
+            self.fail("empty condition")
+        cond = self._cond()
+        self._skip_ws()
+        if self.i < len(self.s):
+            rest = self.s[self.i:]
+            if rest[0] in _OP_CHARS:
+                self.fail(
+                    "spaces are not allowed inside a comparison "
+                    f"(near {rest.split()[0]!r}); write it as a>b"
+                )
+            if rest[0] == "]":
+                self.fail("unexpected ']' with no matching '#or[' or '#and['")
+            self.fail(
+                f"unexpected {rest.split()[0]!r} after the condition; combine "
+                "several conditions with #or[...] or #and[...]"
+            )
+        return cond
+
+    def _skip_ws(self) -> None:
+        while self.i < len(self.s) and self.s[self.i].isspace():
+            self.i += 1
+
+    def _cond(self) -> _Cond:
+        for kind in ("or", "and"):
+            if self.s.startswith(f"#{kind}[", self.i):
+                self.i += len(kind) + 2
+                return self._group(kind)
+        if self.s.startswith("#", self.i):
+            word = self._word()
+            if word in ("#or", "#and"):
+                self.fail(f"write {word}[...] with no space before '['")
+            self.fail(f"unknown {word!r}; only #or[...] and #and[...] exist")
+        return self._atom(self._word())
+
+    def _group(self, kind: str) -> _Group:
+        items: list[_Cond] = []
+        while True:
+            self._skip_ws()
+            if self.i >= len(self.s):
+                self.fail(f"'#{kind}[' is never closed with ']'")
+            if self.s[self.i] == "]":
+                self.i += 1
+                break
+            items.append(self._cond())
+            if self.i < len(self.s) and not (
+                    self.s[self.i].isspace() or self.s[self.i] == "]"
+            ):
+                self.fail(
+                    f"missing space before {self.s[self.i:].split()[0]!r} "
+                    f"inside #{kind}[...]"
+                )
+        if not items:
+            self.fail(f"'#{kind}[]' is empty; give at least one condition")
+        return _Group(kind, tuple(items))
+
+    def _word(self) -> str:
+        """Reads up to whitespace or a bracket, keeping quoted text intact."""
+        start, quote = self.i, ""
+        while self.i < len(self.s):
+            c = self.s[self.i]
+            if quote:
+                if c == quote:
+                    quote = ""
+            elif c in "\"'":
+                quote = c
+            elif c.isspace() or c in "[]":
+                break
+            self.i += 1
+        if quote:
+            self.fail(f"unclosed quote in {self.s[start: self.i]!r}")
+        return self.s[start: self.i]
+
+    def _atom(self, word: str) -> _Cond:
+        if self.i < len(self.s) and self.s[self.i] == "[":
+            self.fail(
+                f"unexpected '[' after {word!r}; groups are written "
+                "#or[...] or #and[...]"
+            )
+        if not word:
+            self.fail("expected a condition")
+        if word.startswith("("):
+            self.fail(f"{word!r}: write #or[a b] / #and[a b], not (or a b)")
+        found = self._find_op(word)
+        if found is None:
+            if _IDENT_RE.fullmatch(word):
+                return _Truthy(word)
+            if self._literal(word) is not None:
+                self.fail(
+                    f"{word!r} is a fixed value, not a condition; compare it "
+                    f"with a variable, e.g. x=={word}"
+                )
+            self.fail(f"{word!r} is not a variable name or a comparison")
+        op, at = found
+        left_text, right_text = word[:at], word[at + len(op):]
+        if not left_text or not right_text:
+            self.fail(
+                f"comparison {word!r} is missing a side; spaces are not allowed "
+                f"inside a comparison, write it as a{op}b"
+            )
+        if self._find_op(right_text) is not None:
+            self.fail(
+                f"{word!r} has more than one operator; use #and[...] to "
+                "combine comparisons"
+            )
+        left, right = self._operand(left_text, word), self._operand(right_text, word)
+        if isinstance(left, _Lit) and isinstance(right, _Lit):
+            self.fail(f"{word!r} compares two fixed values; use a variable")
+        return _Compare(left, op, right, word)
+
+    def _find_op(self, word: str) -> tuple[str, int] | None:
+        quote = ""
+        for at, c in enumerate(word):
+            if quote:
+                if c == quote:
+                    quote = ""
+            elif c in "\"'":
+                quote = c
+            elif c in _OP_CHARS:
+                for op in _OPERATORS:
+                    if word.startswith(op, at):
+                        return op, at
+                hint = " (use == for equality)" if c == "=" else ""
+                self.fail(
+                    f"unknown operator in {word!r}{hint}; "
+                    f"allowed: {' '.join(_OPERATORS)}"
+                )
+        return None
+
+    @staticmethod
+    def _literal(text: str) -> _Lit | None:
+        if _NUMBER_RE.fullmatch(text):
+            return _Lit(float(text) if "." in text else int(text))
+        if (
+                len(text) >= 2
+                and text[0] == text[-1]
+                and text[0] in "\"'"
+                and text[0] not in text[1:-1]
+        ):
+            return _Lit(text[1:-1])
+        return None
+
+    def _operand(self, text: str, word: str) -> _Operand:
+        if _IDENT_RE.fullmatch(text):
+            return _Ref(text)
+        lit = self._literal(text)
+        if lit is None:
+            self.fail(
+                f"{text!r} in {word!r} is not a variable, a number or a quoted string"
+            )
+        return lit
+
+
+def _cond_names(cond: _Cond) -> set[str]:
+    if isinstance(cond, _Truthy):
+        return {cond.name}
+    if isinstance(cond, _Group):
+        return set().union(*(_cond_names(c) for c in cond.items))
+    return {o.name for o in (cond.left, cond.right) if isinstance(o, _Ref)}
+
+
+def _value_kind(value: object) -> str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float | Decimal):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    return None
+
+
+def _evaluate(cond: _Cond, values: Mapping[str, object], where: str) -> bool:
+    """Evaluates a condition. Groups check every item (no short-circuit)."""
+    if isinstance(cond, _Truthy):
+        return _truthy(values.get(cond.name))
+    if isinstance(cond, _Group):
+        results = [_evaluate(c, values, where) for c in cond.items]
+        return any(results) if cond.kind == "or" else all(results)
+
+    sides: list[tuple[str, object]] = []
+    for operand in (cond.left, cond.right):
+        if isinstance(operand, _Lit):
+            sides.append((repr(operand.value), operand.value))
+            continue
+        name = operand.name
+        if name not in values:
+            raise PromptConditionError(
+                f"{where}: `{cond.text}` needs {name!r}, but it was not passed"
+            )
+        if values[name] is None:
+            raise PromptConditionError(
+                f"{where}: `{cond.text}` needs {name!r}, but it is None"
+            )
+        sides.append((name, values[name]))
+
+    kinds = [_value_kind(v) for _, v in sides]
+    for (label, value), kind in zip(sides, kinds, strict=True):
+        if kind is None:
+            raise PromptConditionError(
+                f"{where}: `{cond.text}`: {label} is {type(value).__name__} "
+                f"{value!r}; comparisons accept only numbers and strings"
+            )
+    if kinds[0] != kinds[1]:
+        (l_label, l_val), (r_label, r_val) = sides
+        raise PromptConditionError(
+            f"{where}: `{cond.text}`: {l_label} is a {kinds[0]} ({l_val!r}) but "
+            f"{r_label} is a {kinds[1]} ({r_val!r}); both sides must be numbers "
+            "or both strings"
+        )
+    return _OPERATORS[cond.op](sides[0][1], sides[1][1])
+
+
+# --- body parsing -------------------------------------------------------------
+
+
+def _find_tag_end(body: str, start: int) -> int:
+    """Index of the `}}` closing a tag, ignoring `}}` inside quotes; -1 if none."""
+    quote = ""
+    i = start
+    while i < len(body):
+        c = body[i]
+        if quote:
+            if c == quote:
+                quote = ""
+        elif c in "\"'":
+            quote = c
+        elif body.startswith("}}", i):
+            return i
+        i += 1
+    return -1
+
+
+def _lex(body: str, path: Path, first_line: int) -> list[_Piece]:
     pieces: list[_Piece] = []
-    pos = 0
-    for m in _TAG_RE.finditer(body):
-        if m.start() > pos:
-            pieces.append(body[pos : m.start()])
-        kind = next(k for k in ("if", "else", "end", "var") if m.group(k))
-        pieces.append((kind, m.group(kind) if kind in ("if", "var") else ""))
-        pos = m.end()
-    if pos < len(body):
-        pieces.append(body[pos:])
+    pos = text_start = 0
+
+    def line_at(index: int) -> int:
+        return first_line + body.count("\n", 0, index)
+
+    while (j := body.find("{{", pos)) >= 0:
+        line = line_at(j)
+        where = f"{path}:{line}"
+        tag: _Tag
+        if m := _SIMPLE_TAG_RE.match(body, j):
+            kind = next(k for k in ("else", "end", "var") if m.group(k))
+            tag = _Tag(kind, line, name=m.group("var") or "")
+            end = m.end()
+        elif m := _IF_OPEN_RE.match(body, j):
+            close = _find_tag_end(body, m.end())
+            if close < 0:
+                raise PromptSyntaxError(
+                    f"{where}: '{{{{#if' is never closed with '}}}}' "
+                    "(or a quote inside it is never closed)"
+                )
+            raw = body[m.end(): close]
+            source = " ".join(raw.split())
+
+            def fail(msg: str, where: str = where, source: str = source) -> NoReturn:
+                raise PromptSyntaxError(f"{where}: {msg} in '{{{{#if {source}}}}}'")
+
+            if raw and not raw[0].isspace():
+                fail("put a space after '#if'")
+            tag = _Tag("if", line, cond=_CondParser(raw, fail).parse(), source=source)
+            end = close + 2
+        elif _OLD_END_RE.match(body, j):
+            raise PromptSyntaxError(
+                f"{where}: '{{{{/if}}}}' is not supported; close blocks with "
+                "'{{#endif}}'"
+            )
+        elif _STRAY_TAG_RE.match(body, j):
+            snippet = body[j: j + 40].split("\n")[0]
+            raise PromptSyntaxError(
+                f"{where}: unsupported tag {snippet!r}; only '{{{{#if ...}}}}', "
+                "'{{else}}' and '{{#endif}}' exist"
+            )
+        else:
+            pos = j + 1  # literal '{{', e.g. JSON
+            continue
+        if j > text_start:
+            pieces.append(body[text_start:j])
+        pieces.append(tag)
+        pos = text_start = end
+    if text_start < len(body):
+        pieces.append(body[text_start:])
     return pieces
 
 
 def _is_block_tag(piece: _Piece) -> bool:
-    return isinstance(piece, tuple) and piece[0] != "var"
+    return isinstance(piece, _Tag) and piece.kind != "var"
 
 
 def _starts_line(pieces: Sequence[_Piece], i: int) -> bool:
@@ -223,8 +521,8 @@ def _ends_line(pieces: Sequence[_Piece], i: int) -> bool:
     return (len(head) == 2 or i + 1 == len(pieces) - 1) and not head[0].strip()
 
 
-def _parse_body(body: str, path: Path) -> tuple[_Node, ...]:
-    pieces = _lex(body)
+def _parse_body(body: str, path: Path, first_line: int = 1) -> tuple[_Node, ...]:
+    pieces = _lex(body, path, first_line)
 
     # Lines holding nothing but one block tag disappear entirely.
     standalone = {
@@ -243,11 +541,11 @@ def _parse_body(body: str, path: Path) -> tuple[_Node, ...]:
         if i < len(text) - 1:
             nxt = text[i + 1]
             assert isinstance(nxt, str)
-            text[i + 1] = nxt[nxt.find("\n") + 1 :] if "\n" in nxt else ""
+            text[i + 1] = nxt[nxt.find("\n") + 1:] if "\n" in nxt else ""
 
     root: list[_Node] = []
-    # Each frame: (if-name, opener index, then-nodes, else-nodes or None).
-    stack: list[tuple[str, int, list[_Node], list[_Node] | None]] = []
+    # Each frame: (opening tag, opener index, then-nodes, else-nodes or None).
+    stack: list[tuple[_Tag, int, list[_Node], list[_Node] | None]] = []
 
     def sink() -> list[_Node]:
         if not stack:
@@ -262,43 +560,53 @@ def _parse_body(body: str, path: Path) -> tuple[_Node, ...]:
                 piece = piece[1:]
             skip_newline = False
             if piece:
-                if _STRAY_TAG_RE.search(piece):
-                    raise PromptFormatError(
-                        f"{path}: unsupported '{{{{#...}}}}' or '{{{{/...}}}}' tag in "
-                        f"{piece.strip()[:60]!r}; only {{{{#if x}}}}, {{{{else}}}} "
-                        f"and {{{{/if}}}} exist"
-                    )
                 sink().append(_Text(piece))
             continue
         skip_newline = False
-        kind, name = piece
-        if kind == "var":
-            sink().append(_Var(name))
-        elif kind == "if":
-            stack.append((name, i, [], None))
-        elif kind == "else":
+        where = f"{path}:{piece.line}"
+        if piece.kind == "var":
+            sink().append(_Var(piece.name))
+        elif piece.kind == "if":
+            stack.append((piece, i, [], None))
+        elif piece.kind == "else":
             if not stack:
-                raise PromptFormatError(f"{path}: '{{{{else}}}}' outside an if-block")
+                raise PromptSyntaxError(f"{where}: '{{{{else}}}}' outside an if-block")
             if stack[-1][3] is not None:
-                raise PromptFormatError(
-                    f"{path}: second '{{{{else}}}}' in '{{{{#if {stack[-1][0]}}}}}'"
+                raise PromptSyntaxError(
+                    f"{where}: second '{{{{else}}}}' in "
+                    f"'{{{{#if {stack[-1][0].source}}}}}' "
+                    f"(line {stack[-1][0].line})"
                 )
-            n, at, then, _ = stack.pop()
-            stack.append((n, at, then, []))
+            opener, at, then, _ = stack.pop()
+            stack.append((opener, at, then, []))
         else:  # end
             if not stack:
-                raise PromptFormatError(f"{path}: '{{{{/if}}}}' without '{{{{#if}}}}'")
-            n, at, then, other = stack.pop()
+                raise PromptSyntaxError(
+                    f"{where}: '{{{{#endif}}}}' without a matching '{{{{#if ...}}}}'"
+                )
+            opener, at, then, other = stack.pop()
             newline = None
             whole_line = at in starts and i in ends
             if whole_line and at not in standalone and i not in standalone:
                 nxt = text[i + 1] if i + 1 < len(text) else ""
                 newline = "\n" if isinstance(nxt, str) and nxt.startswith("\n") else ""
                 skip_newline = True
-            sink().append(_If(n, tuple(then), tuple(other or ()), newline))
+            assert opener.cond is not None
+            sink().append(
+                _If(
+                    opener.cond,
+                    opener.source,
+                    opener.line,
+                    tuple(then),
+                    tuple(other or ()),
+                    newline,
+                )
+            )
     if stack:
-        raise PromptFormatError(
-            f"{path}: unclosed '{{{{#if {stack[-1][0]}}}}}' (missing '{{{{/if}}}}')"
+        opener = stack[-1][0]
+        raise PromptSyntaxError(
+            f"{path}:{opener.line}: '{{{{#if {opener.source}}}}}' is never closed "
+            "with '{{#endif}}'"
         )
     return tuple(root)
 
@@ -321,9 +629,11 @@ def _scan(nodes: Sequence[_Node]) -> tuple[list[str], set[str], bool]:
             tokens.update(
                 dict.fromkeys(m.group(1) for m in _TOKEN_RE.finditer(node.text))
             )
-        else:
+        elif isinstance(node, _Var):
             names.add(node.name)
-            has_blocks = has_blocks or isinstance(node, _If)
+        else:
+            names |= _cond_names(node.cond)
+            has_blocks = True
     return list(tokens), names, has_blocks
 
 
@@ -352,7 +662,9 @@ class PromptLibrary:
                     f"duplicate (name={header.name!r}, scope={header.scope!r}): "
                     f"{self._entries[key].path} and {path}"
                 )
-            trees[key] = _parse_body(_split_header(text, path)[1], path)
+            trees[key] = _parse_body(
+                _split_header(text, path)[1], path, _body_start_line(text)
+            )
             self._entries[key] = _Entry(path, header, frozenset(), False)
             self._scopes_by_name.setdefault(header.name, []).append(header.scope)
         for scope_list in self._scopes_by_name.values():
@@ -397,22 +709,22 @@ class PromptLibrary:
         return self._entries[self._resolve_target(name, scope)].header
 
     def required_variables(
-        self,
-        name: str,
-        scope: str | None = None,
-        *,
-        scopes: Mapping[str, str] | None = None,
+            self,
+            name: str,
+            scope: str | None = None,
+            *,
+            scopes: Mapping[str, str] | None = None,
     ) -> set[str]:
         """Returns every variable `render(name, ...)` will require."""
         key = self._resolve_target(name, scope)
         return self._walk(key, dict(scopes or {}), ())[0]
 
     def optional_variables(
-        self,
-        name: str,
-        scope: str | None = None,
-        *,
-        scopes: Mapping[str, str] | None = None,
+            self,
+            name: str,
+            scope: str | None = None,
+            *,
+            scopes: Mapping[str, str] | None = None,
     ) -> set[str]:
         """Returns every variable `render(name, ...)` accepts but can do without."""
         key = self._resolve_target(name, scope)
@@ -420,12 +732,12 @@ class PromptLibrary:
         return optional - required
 
     def render(
-        self,
-        name: str,
-        *,
-        scope: str | None = None,
-        variables: Mapping[str, object] | None = None,
-        scopes: Mapping[str, str] | None = None,
+            self,
+            name: str,
+            *,
+            scope: str | None = None,
+            variables: Mapping[str, object] | None = None,
+            scopes: Mapping[str, str] | None = None,
     ) -> str:
         """Renders a fragment and its includes, leaves first.
 
@@ -478,7 +790,7 @@ class PromptLibrary:
         return (name, known[0])
 
     def _resolve_include(
-        self, token: str, scope_map: Mapping[str, str], referrer: _Key
+            self, token: str, scope_map: Mapping[str, str], referrer: _Key
     ) -> _Key:
         known = self._scopes_by_name.get(token)
         if not known:
@@ -501,12 +813,11 @@ class PromptLibrary:
 
     def _read_tree(self, key: _Key) -> tuple[_Node, ...]:
         path = self._entries[key].path
-        return _parse_body(
-            _split_header(path.read_text(encoding="utf-8"), path)[1], path
-        )
+        text = path.read_text(encoding="utf-8")
+        return _parse_body(_split_header(text, path)[1], path, _body_start_line(text))
 
     def _walk(
-        self, key: _Key, scope_map: Mapping[str, str], stack: tuple[_Key, ...]
+            self, key: _Key, scope_map: Mapping[str, str], stack: tuple[_Key, ...]
     ) -> tuple[set[str], set[str]]:
         """Returns (required, optional) variables across the include tree."""
         if key in stack:
@@ -523,11 +834,11 @@ class PromptLibrary:
         return required, optional
 
     def _render(
-        self,
-        key: _Key,
-        values: Mapping[str, object],
-        scope_map: Mapping[str, str],
-        memo: dict[_Key, str],
+            self,
+            key: _Key,
+            values: Mapping[str, object],
+            scope_map: Mapping[str, str],
+            memo: dict[_Key, str],
     ) -> str:
         if key in memo:
             return memo[key]
@@ -549,10 +860,9 @@ class PromptLibrary:
                 elif isinstance(node, _Var):
                     parts.append(_fmt_value(values.get(node.name)))
                 else:
-                    branch = (
-                        node.then if _truthy(values.get(node.name)) else node.otherwise
-                    )
-                    out = render_nodes(branch)
+                    where = f"{_fmt_key(key)} ({entry.path}:{node.line})"
+                    keep = _evaluate(node.cond, values, where)
+                    out = render_nodes(node.then if keep else node.otherwise)
                     if node.newline is None:
                         parts.append(out)
                     elif out.strip():
@@ -607,4 +917,6 @@ def load_prompt(group: str, name: str) -> str:
 @cache
 def prompt_library(*subdirs: str) -> PromptLibrary:
     """Returns a cached, validated `PromptLibrary` under `prompts_dir`."""
+    if not subdirs:
+        subdirs = (get_settings().prompts_dir,)
     return PromptLibrary(get_settings().prompts_dir.joinpath(*subdirs))

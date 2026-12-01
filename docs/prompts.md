@@ -7,6 +7,16 @@ Each rule has an ID (`H2`, `I5`, ...). The test for a rule is named after it:
 `test_h2_...` in `tests/unit/test_prompts.py`. If you change a rule, change
 its test, and the other way round.
 
+Errors fall into two groups:
+
+- **Load time:** raised when the library is built (`prompt_library()` or
+  `PromptLibrary(path)`). These are mistakes in the prompt files: bad headers,
+  bad syntax, unknown names. You see them in tests or at startup, before any
+  user request.
+- **Render time:** raised by `render()` when the **data** for one request
+  breaks a rule, for example a comparison gets `None` or a string where a
+  number was expected. The code that builds the variables has to fix these.
+
 | Section | Prefix | Covers |
 |---|---|---|
 | [1. Files and loading](#1-files-and-loading) | F | Where prompts live, how they are found and validated |
@@ -16,8 +26,9 @@ its test, and the other way round.
 | [5. Includes](#5-includes) | I | Composing prompts out of other prompts |
 | [6. Scopes](#6-scopes) | S | Variants of one prompt (formal or casual, short or long, ...) |
 | [7. Conditionals](#7-conditionals) | C | Showing or hiding parts depending on data |
-| [8. Retrieval API](#8-retrieval-api) | A | Python calls to load and render |
-| [9. Errors](#9-errors) | E | What fails, when, and with which exception |
+| [8. Condition expressions](#8-condition-expressions) | X | `#or[...]`, `#and[...]` and comparisons inside `{{#if ...}}` |
+| [9. Retrieval API](#9-retrieval-api) | A | Python calls to load and render |
+| [10. Errors](#10-errors) | E | What fails, when, and with which exception |
 
 ---
 
@@ -38,12 +49,12 @@ optional:
   - custom_instructions
 -->
 Ticker under research: {ticker}
-{{#if date}}Current date: {{date}}{{#if weekday}} ({{weekday}}){{/if}}{{/if}}
-{{#if location}}User's approximate location: {{location}}{{/if}}
+{{#if date}}Current date: {{date}}{{#if weekday}} ({{weekday}}){{#endif}}{{#endif}}
+{{#if location}}User's approximate location: {{location}}{{#endif}}
 {{#if custom_instructions}}
 Custom instructions:
 {{custom_instructions}}
-{{/if}}
+{{#endif}}
 
 {research_guidelines}
 ```
@@ -124,7 +135,11 @@ optional:
 | `{name}` standing alone, `name` declared in this file's header | variable | V2 |
 | `{name}` standing alone, not declared | include another prompt | I1 |
 | `{{name}}` | variable, anywhere | V3 |
-| `{{#if name}}` / `{{else}}` / `{{/if}}` | conditional block | C1 |
+| `{{#if condition}}` / `{{else}}` / `{{#endif}}` | conditional block | C1, X1–X12 |
+
+Any other tag starting with `{{#` or `{{/` is a load-time syntax error. A
+`{{` that isn't followed by one of these (JSON like `{{"a": 1}}`) is
+literal text.
 
 ## 4. Variables
 
@@ -185,22 +200,55 @@ tone_casual.md   ->  name: tone   scope: casual
 ## 7. Conditionals
 
 ```text
-{{#if name}} ... {{/if}}
-{{#if name}} ... {{else}} ... {{/if}}
+{{#if condition}} ... {{#endif}}
+{{#if condition}} ... {{else}} ... {{#endif}}
+```
+
+`condition` is a variable name, a comparison, or an `#or[...]` / `#and[...]`
+group. See section 8 for what a condition may contain.
+
+| ID | Rule |
+|----|------|
+| **C1** | `{{#if cond}}` keeps its first branch when `cond` is true, otherwise the `{{else}}` branch, or nothing. Blocks open with `{{#if ...}}` and **close with `{{#endif}}`**. `{{/if}}` is a load-time syntax error. Blocks nest. Spaces inside the simple tags are fine (`{{ else }}`, `{{ #endif }}`). |
+| **C2** | A **bare variable name** as the condition (`{{#if location}}`) tests whether it has a value. **Falsy:** missing, `None`, `False`, `0`, `""`, whitespace-only strings, and empty lists, dicts and sets. **Truthy:** everything else, including the string `"0"` and `[0]`. A bare name never raises, even when the variable is missing. |
+| **C3** | If a block **takes up a whole line** (it opens at the start of the line and closes at its end) and renders empty, the **whole line is removed**, newline included. A block in the middle of a line just disappears and leaves the text around it: `A {{#if x}}B{{#endif}} C` gives `A  C`. |
+| **C4** | A line holding **only** `{{#if ...}}`, `{{else}}` or `{{#endif}}` (plus whitespace) is removed, so multi-line blocks leave no tag lines behind. Indentation of the content lines is kept. |
+| **C5** | In a prompt that uses at least one block, runs of two or more blank lines collapse to one, and leading and trailing newlines are trimmed. Prompts without blocks are rendered exactly as written. |
+| **C6** | Variables and includes work inside blocks. See I10 for the variables of hidden includes. |
+| **C7** | Block mistakes fail at **load** with `PromptSyntaxError`: an `{{#if}}` that's never closed, a stray `{{#endif}}` or `{{else}}`, a second `{{else}}`, `{{/if}}`, or any other `{{#...}}` or `{{/...}}` tag (`#each`, `#unless`, ...). An undeclared variable in a condition raises `PromptFormatError` (X7). |
+| **C8** | Worked example: a context block where every line is optional. See the `test_c8_*` tests for the exact output when nothing, some, or all values are given. |
+
+## 8. Condition expressions
+
+```text
+{{#if location}}                                       variable has a value (C2)
+{{#if price>100}}                                      comparison
+{{#if market=="NSE"}}                                  comparison with a fixed string
+{{#if #or[date user_name language]}}                   any of them is true
+{{#if #and[ticker price>0]}}                           all of them are true
+{{#if #or[#and[a b] market!="BSE"]}}                   groups nest
+{{#if #or[
+    date user_name language location
+    model_name knowledge_cutoff memory
+]}}                                                    a tag may span lines
 ```
 
 | ID | Rule |
 |----|------|
-| **C1** | `{{#if x}}` keeps its first branch when `x` is truthy, otherwise the `{{else}}` branch, or nothing. Blocks nest. `x` must be declared in this file, as required or optional. Spaces inside tags are fine (`{{ #if x }}`). |
-| **C2** | **Falsy:** missing, `None`, `False`, `0`, `""`, whitespace-only strings, and empty lists, dicts and sets. **Truthy:** everything else, including the string `"0"` and `[0]`. |
-| **C3** | If a block **takes up a whole line** (it opens at the start of the line and closes at its end) and renders empty, the **whole line is removed**, newline included. A block in the middle of a line just disappears and leaves the text around it: `A {{#if x}}B{{/if}} C` gives `A  C`. |
-| **C4** | A line holding **only** `{{#if ...}}`, `{{else}}` or `{{/if}}` (plus whitespace) is removed, so multi-line blocks leave no tag lines behind. Indentation of the content lines is kept. |
-| **C5** | In a prompt that uses at least one block, runs of two or more blank lines collapse to one, and leading and trailing newlines are trimmed. Prompts without blocks are rendered exactly as written. |
-| **C6** | Variables and includes work inside blocks. See I10 for the variables of hidden includes. |
-| **C7** | Block mistakes fail at **load**: an unclosed `{{#if}}`, a stray `{{/if}}` or `{{else}}`, a second `{{else}}`, an `{{#if}}` on an undeclared name, or any other `{{#...}}` or `{{/...}}` tag (`#each`, `#unless`, ...). |
-| **C8** | Worked example: a context block where every line is optional. See the `test_c8_*` tests for the exact output when nothing, some, or all values are given. |
+| **X1** | **Where:** conditions exist only inside `{{#if ...}}`. Write at least one space after `#if`. The tag ends at the first `}}` that isn't inside quotes, so it may span several lines. |
+| **X2** | **What:** exactly one condition per `{{#if}}`, which is one of: a variable name (C2), a comparison (X3), or a group (X5). To test more than one thing, wrap them in `#or[...]` or `#and[...]`. `{{#if a b}}` is an error. |
+| **X3** | **Comparison:** `left OP right`, with operators `==` `!=` `>` `<` `>=` `<=`. **No spaces anywhere in a comparison:** write `price>100`, not `price > 100`. The only exception is inside a quoted string (`name=="Ana Lee"`). Use one operator per comparison: `a<b<c` is an error, so write `#and[a<b b<c]`. A single `=` is an error (use `==`). |
+| **X4** | **Operands:** a declared variable, a number (`100`, `-2.5`; digits with an optional `-` and decimal part), or a quoted string (`"NSE"` or `'NSE'`, with no escapes, and it can't contain its own quote character). At least one side must be a variable: `1<2` is an error. A fixed value alone (`{{#if 5}}`) isn't a condition. |
+| **X5** | **Groups:** `#or[...]` and `#and[...]`, with no space before `[`. Items are separated by whitespace (spaces or newlines). There must be at least one item. Items can be any condition, including other groups, nested to any depth. `(or a b)`, `#xor[...]`, `#not` and anything else starting with `#` are errors. |
+| **X6** | **Syntax errors are found at load** and raise `PromptSyntaxError` (a `PromptFormatError`). The message gives `file.md:LINE`, what's wrong, and the tag, for example `context.md:13: spaces are not allowed inside a comparison (near '>'); write it as a>b in '{{#if a > b}}'`. |
+| **X7** | Every variable in a condition must be declared in this file's header (`variables:` or `optional:`), otherwise `PromptFormatError` at load. |
+| **X8** | **Render time:** if a variable used in a **comparison** wasn't passed, or is `None`, `render()` raises `PromptConditionError` (a `PromptVariableError`). A bare name (C2) and bare names inside groups still use truthiness and never raise. |
+| **X9** | **Render time:** both sides of a comparison must be **numbers** (`int`, `float`, `Decimal`; `bool` doesn't count) or both **strings**. Otherwise `render()` raises `PromptConditionError`: `"120"` vs `100`, `5` vs `"NSE"`, `True` vs `1`, and lists all raise. Numbers compare by value. Strings compare as text (case-sensitive, character by character), so `"10" < "9"` is true. Pass numbers as numbers. |
+| **X10** | **Evaluation:** inside a group, **every item is evaluated**, with no short-circuit. `#and[price price>1]` still raises when `price` is missing. To check that a value exists before comparing it, **nest** the blocks: `{{#if price}}{{#if price>1}}...{{#endif}}{{#endif}}`. Conditions inside a branch that isn't rendered are never evaluated. |
+| **X11** | `#or[...]` is true when at least one item is true, and `#and[...]` when all items are true. |
+| **X12** | All the line rules (C3–C5) work the same for expressions as for bare names. |
 
-## 8. Retrieval API
+## 9. Retrieval API
 
 ```python
 from equityresearch.prompts import PromptLibrary, load_prompt, prompt_library
@@ -216,14 +264,16 @@ from equityresearch.prompts import PromptLibrary, load_prompt, prompt_library
 | **A6** | `load_prompt(group, name)` | Returns the **raw** text of `<prompts_dir>/<group>/<name>.md`, header included, with nothing rendered. Here `name` is the **file name**, not the header name. Raises `FileNotFoundError` if the file is missing. Use it only when you need the file as-is. |
 | **A7** | — | The bundled templates must always load and render. The test suite renders `equity_analyst` to check this. |
 
-## 9. Errors
+## 10. Errors
 
 | ID | Exception | When | Raised at |
 |----|-----------|------|-----------|
 | **E1** | `NotADirectoryError` | The library root doesn't exist (F1). | load |
-| **E2** | `PromptFormatError` (a `ValueError`) | Header problems (H1–H11), duplicate `(name, scope)`, unknown include (I4), undeclared `{{x}}` or `{{#if x}}`, block mistakes (C7). | load |
+| **E2** | `PromptFormatError` (a `ValueError`) | Header problems (H1–H11), duplicate `(name, scope)`, unknown include (I4), undeclared variable in `{{x}}` or in a condition (X7). | load |
+| **E2** | `PromptSyntaxError` (a `PromptFormatError`) | Bad tags and blocks (C7) and bad conditions (X1–X6). The message gives `file.md:LINE`. | load |
 | **E3** | `PromptResolutionError` (a `ValueError`) | Unknown prompt name or scope, ambiguous include without `scopes=` (S3), include cycle (I8). | load (cycles) or render |
 | **E4** | `PromptVariableError` (a `ValueError`) | Missing required or unexpected variables (V7). | render |
+| **E4** | `PromptConditionError` (a `PromptVariableError`) | A comparison got a missing or `None` value (X8) or mismatched types (X9). | render |
 
 Every message names the file or prompt involved.
 
@@ -234,7 +284,9 @@ Every message names the file or prompt involved.
 These are deliberately left out. Build the value in Python before rendering
 instead.
 
-- Loops (`#each`), `#unless`, `else if`, comparisons or expressions in `#if`.
+- Loops (`#each`), `#unless`, `#not`, `else if` (nest an `{{#if}}` inside `{{else}}` instead).
+- `in`, `contains`, arithmetic (`a+b>c`), or anything beyond the six
+  comparison operators.
 - Filters or formatting (`{{date | upper}}`).
 - Arguments to includes (I9) or includes chosen by a variable's value (use scopes).
 - Escaping: there's no way to write a literal standalone `{name}` when `name`
@@ -249,7 +301,10 @@ instead.
 2. Write a one-line `description:` with no `-->` in it (H2).
 3. List always-present data under `variables:` and maybe-missing data under
    `optional:` (V1). Don't declare variables you don't use (V6).
-4. Wrap every line that uses an optional value in `{{#if x}} ... {{/if}}` (C3).
+4. Wrap every line that uses an optional value in `{{#if x}} ... {{#endif}}` (C3).
+   Write comparisons without spaces (`price>100`), and group several
+   conditions with `#or[...]` / `#and[...]` (X3, X5). Nest blocks to check
+   that a value exists before comparing it (X10).
 5. Use `{{x}}` inside sentences (V3), and put each `{include}` on its own line
    (I3).
 6. Run `uv run pytest tests/unit/test_prompts.py`. Loading the library checks

@@ -10,9 +10,11 @@ import pytest
 
 from equityresearch.prompts import (
     DEFAULT_SCOPE,
+    PromptConditionError,
     PromptFormatError,
     PromptLibrary,
     PromptResolutionError,
+    PromptSyntaxError,
     PromptVariableError,
     load_prompt,
     prompt_library,
@@ -167,7 +169,7 @@ def test_h6_repeated_key_last_wins(tmp_path: Path) -> None:
 def test_h7_quotes_are_removed(tmp_path: Path) -> None:
     header = 'name: \'a\'\nscope: "s"\nvariables:\n  - "x"'
     h = _lib(tmp_path, a=(header, "{x}")).header("a")
-    assert (h.name, h.scope, h.variables) == ("a", "s", {"x"})
+    assert (h.name, h.scope, h.variables) == ("a", "s", frozenset({"x"}))
 
 
 def test_h8_list_layout(tmp_path: Path) -> None:
@@ -382,7 +384,7 @@ def test_i6_included_prompt_applies_own_cleanup(tmp_path: Path) -> None:
     lib = _lib(
         tmp_path,
         a=("name: a\n" + _opt("v"), "start\n{b}\nend"),
-        b=("name: b\n" + _opt("v"), "{{#if v}}\nV\n\n\n{{/if}}\ntail"),
+        b=("name: b\n" + _opt("v"), "{{#if v}}\nV\n\n\n{{#endif}}\ntail"),
     )
     assert lib.render("a", variables={"v": 1}) == "start\nV\n\ntail\nend"
     assert lib.render("a") == "start\ntail\nend"
@@ -412,7 +414,7 @@ def test_i9_variants_via_variables_not_arguments(tmp_path: Path) -> None:
     lib = _lib(
         tmp_path,
         a=("name: a\n" + _opt("brief"), "{b}"),
-        b=("name: b\n" + _opt("brief"), "{{#if brief}}Short.{{else}}Long.{{/if}}"),
+        b=("name: b\n" + _opt("brief"), "{{#if brief}}Short.{{else}}Long.{{#endif}}"),
     )
     assert lib.render("a", variables={"brief": True}) == "Short."
     assert lib.render("a") == "Long."
@@ -421,7 +423,7 @@ def test_i9_variants_via_variables_not_arguments(tmp_path: Path) -> None:
 def test_i10_hidden_include_still_needs_required_vars(tmp_path: Path) -> None:
     lib = _lib(
         tmp_path,
-        a=("name: a\n" + _opt("show"), "{{#if show}}\n{b}\n{{/if}}"),
+        a=("name: a\n" + _opt("show"), "{{#if show}}\n{b}\n{{#endif}}"),
         b=("name: b\n" + _req("v"), "{v}"),
     )
     with pytest.raises(PromptVariableError, match="missing"):
@@ -508,14 +510,14 @@ def test_s7_adding_a_scope_makes_includes_ambiguous(tmp_path: Path) -> None:
 
 
 def test_c1_if_else(tmp_path: Path) -> None:
-    body = "{{#if who}}Hi {{who}}{{else}}Hi there{{/if}}"
+    body = "{{#if who}}Hi {{who}}{{else}}Hi there{{#endif}}"
     lib = _lib(tmp_path, a=("name: a\n" + _opt("who"), body))
     assert lib.render("a") == "Hi there"
     assert lib.render("a", variables={"who": "Ana"}) == "Hi Ana"
 
 
 def test_c1_nested_blocks_and_tag_spacing(tmp_path: Path) -> None:
-    body = "{{ #if a }}A{{#if b}}B{{ else }}-{{ /if }}{{/if}}"
+    body = "{{ #if a }}A{{#if b}}B{{ else }}-{{ #endif }}{{#endif}}"
     lib = _lib(tmp_path, a=("name: a\n" + _opt("a", "b"), body))
     assert lib.render("a", variables={"a": 1, "b": 1}) == "AB"
     assert lib.render("a", variables={"a": 1}) == "A-"
@@ -523,7 +525,9 @@ def test_c1_nested_blocks_and_tag_spacing(tmp_path: Path) -> None:
 
 
 def test_c1_if_on_required_variable(tmp_path: Path) -> None:
-    lib = _lib(tmp_path, a=("name: a\n" + _req("n"), "{{#if n}}yes{{else}}no{{/if}}"))
+    lib = _lib(
+        tmp_path, a=("name: a\n" + _req("n"), "{{#if n}}yes{{else}}no{{#endif}}")
+    )
     assert lib.render("a", variables={"n": 0}) == "no"
 
 
@@ -546,31 +550,34 @@ def test_c1_if_on_required_variable(tmp_path: Path) -> None:
     ],
 )
 def test_c2_truthiness(tmp_path: Path, value: object, kept: bool) -> None:
-    lib = _lib(tmp_path, a=("name: a\n" + _opt("x"), "{{#if x}}y{{/if}}"))
+    lib = _lib(tmp_path, a=("name: a\n" + _opt("x"), "{{#if x}}y{{#endif}}"))
     assert lib.render("a", variables={"x": value}) == ("y" if kept else "")
 
 
 def test_c3_false_whole_line_block_removes_line(tmp_path: Path) -> None:
-    body = "{{#if x}}first{{/if}}\nA\n{{#if x}}X: {{x}}{{/if}}\nB\n{{#if x}}last{{/if}}"
+    body = (
+        "{{#if x}}first{{#endif}}\nA\n{{#if x}}X: {{x}}{{#endif}}\nB\n"
+        "{{#if x}}last{{#endif}}"
+    )
     lib = _lib(tmp_path, a=("name: a\n" + _opt("x"), body))
     assert lib.render("a") == "A\nB"
     assert lib.render("a", variables={"x": 1}) == "first\nA\nX: 1\nB\nlast"
 
 
 def test_c3_mid_line_block_keeps_surrounding_text(tmp_path: Path) -> None:
-    lib = _lib(tmp_path, a=("name: a\n" + _opt("x"), "A {{#if x}}B{{/if}} C"))
+    lib = _lib(tmp_path, a=("name: a\n" + _opt("x"), "A {{#if x}}B{{#endif}} C"))
     assert lib.render("a") == "A  C"
 
 
 def test_c4_standalone_tag_lines_vanish(tmp_path: Path) -> None:
-    body = "start\n  {{#if x}}\n  yes\n  {{else}}\n  no\n  {{/if}}\nend"
+    body = "start\n  {{#if x}}\n  yes\n  {{else}}\n  no\n  {{#endif}}\nend"
     lib = _lib(tmp_path, a=("name: a\n" + _opt("x"), body))
     assert lib.render("a", variables={"x": 1}) == "start\n  yes\nend"
     assert lib.render("a") == "start\n  no\nend"
 
 
 def test_c5_blank_runs_collapse_with_blocks(tmp_path: Path) -> None:
-    body = "A\n\n{{#if x}}B{{/if}}\n\nC"
+    body = "A\n\n{{#if x}}B{{#endif}}\n\nC"
     lib = _lib(tmp_path, a=("name: a\n" + _opt("x"), body))
     assert lib.render("a") == "A\n\nC"
     assert lib.render("a", variables={"x": 1}) == "A\n\nB\n\nC"
@@ -582,7 +589,7 @@ def test_c5_prompts_without_blocks_untouched(tmp_path: Path) -> None:
 
 
 def test_c6_include_inside_block(tmp_path: Path) -> None:
-    body = "{{#if x}}\n{b}\n{{/if}}\n{{#if x}}{b}{{/if}}"
+    body = "{{#if x}}\n{b}\n{{#endif}}\n{{#if x}}{b}{{#endif}}"
     lib = _lib(tmp_path, a=("name: a\n" + _opt("x"), body), b=("name: b", "B"))
     assert lib.render("a", variables={"x": 1}) == "B\nB"
     assert lib.render("a") == ""
@@ -591,13 +598,14 @@ def test_c6_include_inside_block(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("body", "match"),
     [
-        ("{{#if x}}open", "unclosed"),
-        ("close{{/if}}", "without"),
+        ("{{#if x}}open", "never closed"),
+        ("{{#if x}}a{{/if}}", "use|#endif"),
+        ("close{{#endif}}", "without"),
         ("{{else}}", "outside"),
-        ("{{#if x}}a{{else}}b{{else}}c{{/if}}", "second"),
-        ("{{#if undeclared}}a{{/if}}", "not listed"),
+        ("{{#if x}}a{{else}}b{{else}}c{{#endif}}", "second"),
+        ("{{#if undeclared}}a{{#endif}}", "not listed"),
         ("{{#each x}}a{{/each}}", "unsupported"),
-        ("{{#unless x}}a{{/if}}", "unsupported"),
+        ("{{#unless x}}a{{#endif}}", "unsupported"),
     ],
 )
 def test_c7_block_mistakes_fail_at_load(tmp_path: Path, body: str, match: str) -> None:
@@ -606,19 +614,19 @@ def test_c7_block_mistakes_fail_at_load(tmp_path: Path, body: str, match: str) -
 
 
 _DATE_LINE = (
-    "{{#if date}}Current date: {{date}}{{#if weekday}} ({{weekday}}){{/if}}"
-    "{{#if time}}, {{time}}{{/if}}{{#if timezone}} {{timezone}}{{/if}}{{/if}}"
+    "{{#if date}}Current date: {{date}}{{#if weekday}} ({{weekday}}){{#endif}}"
+    "{{#if time}}, {{time}}{{#endif}}{{#if timezone}} {{timezone}}{{#endif}}{{#endif}}"
 )
 _CONTEXT_BODY = (
     _DATE_LINE
     + """
-{{#if location}}User's approximate location: {{location}}{{/if}}
-{{#if user_name}}User's name: {{user_name}}{{/if}}
-{{#if tools}}Tools available to you: {{tools}}.{{/if}}
+{{#if location}}User's approximate location: {{location}}{{#endif}}
+{{#if user_name}}User's name: {{user_name}}{{#endif}}
+{{#if tools}}Tools available to you: {{tools}}.{{#endif}}
 {{#if custom_instructions}}
 Custom instructions:
 {{custom_instructions}}
-{{/if}}
+{{#endif}}
 Be helpful."""
 )
 _CONTEXT_HEADER = "name: ctx\n" + _opt(
@@ -670,7 +678,219 @@ def test_c8_context_block_full(tmp_path: Path) -> None:
     )
 
 
-# === 8. Retrieval API ========================================================
+# === 8. Condition expressions ===============================================
+
+_VARS = _opt("a", "b", "c", "price", "market", "name")
+
+
+def _cond(tmp_path: Path, cond: str) -> PromptLibrary:
+    """Library with one prompt 'p' rendering Y/N for `cond`."""
+    return _lib(
+        tmp_path,
+        p=("name: p\n" + _VARS, f"{{{{#if {cond}}}}}Y{{{{else}}}}N{{{{#endif}}}}"),
+    )
+
+
+def _yn(tmp_path: Path, cond: str, **values: object) -> str:
+    return _cond(tmp_path, cond).render("p", variables=values)
+
+
+def test_x1_tag_may_span_lines(tmp_path: Path) -> None:
+    body = "{{#if #or[\n    a\n    b\n]}}\nY\n{{#endif}}"
+    lib = _lib(tmp_path, p=("name: p\n" + _VARS, body))
+    assert lib.render("p", variables={"b": 1}) == "Y"
+    assert lib.render("p") == ""
+
+
+def test_x1_closing_braces_inside_quotes_are_text(tmp_path: Path) -> None:
+    assert _yn(tmp_path, 'name=="}}"', name="}}") == "Y"
+
+
+def test_x1_space_after_if_required(tmp_path: Path) -> None:
+    with pytest.raises(PromptSyntaxError, match="space after '#if'"):
+        _lib(tmp_path, p=("name: p\n" + _VARS, "{{#if#or[a]}}x{{#endif}}"))
+
+
+def test_x2_one_condition_per_if(tmp_path: Path) -> None:
+    with pytest.raises(PromptSyntaxError, match="combine several conditions"):
+        _cond(tmp_path, "a b")
+    assert _yn(tmp_path, "#or[a b]", b=1) == "Y"
+
+
+@pytest.mark.parametrize(
+    ("cond", "values", "expected"),
+    [
+        ("price==100", {"price": 100}, "Y"),
+        ("price!=100", {"price": 100}, "N"),
+        ("price>100", {"price": 100.5}, "Y"),
+        ("price<100", {"price": 100}, "N"),
+        ("price>=100", {"price": 100}, "Y"),
+        ("price<=100", {"price": 99}, "Y"),
+        ("price>-2.5", {"price": 0}, "Y"),
+        ("100<price", {"price": 101}, "Y"),
+        ("a>=b", {"a": 2, "b": 2.0}, "Y"),
+        ('market=="NSE"', {"market": "NSE"}, "Y"),
+        ("market=='NSE'", {"market": "BSE"}, "N"),
+        ('name=="Ana Lee"', {"name": "Ana Lee"}, "Y"),
+        ('market>"A"', {"market": "B"}, "Y"),
+    ],
+)
+def test_x3_x4_comparisons(
+    tmp_path: Path, cond: str, values: dict[str, object], expected: str
+) -> None:
+    assert _yn(tmp_path, cond, **values) == expected
+
+
+@pytest.mark.parametrize(
+    ("cond", "values", "expected"),
+    [
+        ("#or[a b c]", {"b": "x"}, "Y"),
+        ("#or[a b c]", {}, "N"),
+        ("#and[a b]", {"a": 1, "b": 1}, "Y"),
+        ("#and[a b]", {"a": 1}, "N"),
+        ("#or[a]", {"a": 1}, "Y"),
+        ("#and[a price>100]", {"a": 1, "price": 150}, "Y"),
+        ('#or[#and[a b] market=="NSE"]', {"market": "NSE"}, "Y"),
+        ("#and[#or[a b] #or[c price>1]]", {"b": 1, "price": 2}, "Y"),
+        ("#and[#or[a b] #or[c price>1]]", {"b": 1, "price": 0}, "N"),
+        ("#or[ a   b ]", {"b": 1}, "Y"),
+    ],
+)
+def test_x5_x11_groups_and_nesting(
+    tmp_path: Path, cond: str, values: dict[str, object], expected: str
+) -> None:
+    assert _yn(tmp_path, cond, **values) == expected
+
+
+@pytest.mark.parametrize(
+    ("cond", "match"),
+    [
+        ("a > b", "spaces are not allowed"),
+        ("a> b", "missing a side"),
+        ("#or[a > b c]", "spaces are not allowed"),
+        ("a=b", "use == for equality"),
+        ("a=>b", "unknown operator"),
+        ("a<b<c", "more than one operator"),
+        ("a b", "combine several conditions"),
+        ("a]", "unexpected ']'"),
+        ("#or[a b", "never closed with ']'"),
+        ("#or[]", "empty"),
+        ("#or [a]", "no space before"),
+        ("#xor[a]", "unknown '#xor'"),
+        ("#or[a]b", "unexpected"),
+        ("a[b]", "unexpected '\\['"),
+        ("5", "fixed value"),
+        ('"NSE"', "fixed value"),
+        ("1<2", "two fixed values"),
+        ("a>b-c", "not a variable, a number or a quoted string"),
+        ("a>1.", "not a variable, a number or a quoted string"),
+        ("(or a b)", "not \\(or a b\\)"),
+        ("", "empty condition"),
+    ],
+)
+def test_x6_syntax_errors_at_load(tmp_path: Path, cond: str, match: str) -> None:
+    with pytest.raises(PromptSyntaxError, match=match):
+        _cond(tmp_path, cond)
+
+
+def test_x6_unclosed_quote_or_tag(tmp_path: Path) -> None:
+    with pytest.raises(PromptSyntaxError, match="never closed"):
+        _lib(tmp_path, p=("name: p\n" + _VARS, '{{#if name=="x}}y{{#endif}}'))
+
+
+def test_x6_error_shows_file_line_and_tag(tmp_path: Path) -> None:
+    body = "line one\nline two\n{{#if a > b}}x{{#endif}}"
+    _write(tmp_path, "p.md", "name: p\n" + _VARS, body)
+    # header is 10 lines and the tag is the 3rd body line: line 13 of the file
+    with pytest.raises(PromptSyntaxError, match=r"p\.md:13: .*'\{\{#if a > b\}\}'"):
+        PromptLibrary(tmp_path)
+
+
+def test_x6_syntax_error_is_a_format_error() -> None:
+    assert issubclass(PromptSyntaxError, PromptFormatError)
+
+
+def test_x7_condition_variables_must_be_declared(tmp_path: Path) -> None:
+    with pytest.raises(PromptFormatError, match="not listed"):
+        _cond(tmp_path, "#or[a undeclared>1]")
+
+
+@pytest.mark.parametrize(
+    ("values", "match"),
+    [
+        ({}, "'price', but it was not passed"),
+        ({"price": None}, "'price', but it is None"),
+    ],
+)
+def test_x8_missing_or_none_in_comparison_raises(
+    tmp_path: Path, values: dict[str, object], match: str
+) -> None:
+    lib = _cond(tmp_path, "price>100")
+    with pytest.raises(PromptConditionError, match=match):
+        lib.render("p", variables=values)
+
+
+def test_x8_bare_name_still_uses_truthiness(tmp_path: Path) -> None:
+    assert _yn(tmp_path, "price") == "N"
+    assert _yn(tmp_path, "price", price=None) == "N"
+
+
+@pytest.mark.parametrize(
+    ("cond", "values", "match"),
+    [
+        ("price>100", {"price": "120"}, "both sides must be numbers or both strings"),
+        ('market=="NSE"', {"market": 5}, "both sides must be"),
+        ("a==b", {"a": 1, "b": "1"}, "both sides must be"),
+        ("a==1", {"a": True}, "only numbers and strings"),
+        ("a==b", {"a": [1], "b": [1]}, "only numbers and strings"),
+    ],
+)
+def test_x9_type_mismatch_raises(
+    tmp_path: Path, cond: str, values: dict[str, object], match: str
+) -> None:
+    lib = _cond(tmp_path, cond)
+    with pytest.raises(PromptConditionError, match=match):
+        lib.render("p", variables=values)
+
+
+def test_x9_strings_compare_as_text(tmp_path: Path) -> None:
+    assert _yn(tmp_path, "a<b", a="10", b="9") == "Y"
+
+
+def test_x9_condition_error_is_a_variable_error() -> None:
+    assert issubclass(PromptConditionError, PromptVariableError)
+
+
+def test_x10_no_short_circuit_in_groups(tmp_path: Path) -> None:
+    lib = _cond(tmp_path, "#or[a price>1]")
+    with pytest.raises(PromptConditionError, match="price"):
+        lib.render("p", variables={"a": 1})
+    lib = _cond(tmp_path, "#and[price price>1]")
+    with pytest.raises(PromptConditionError, match="price"):
+        lib.render("p")
+
+
+def test_x10_guard_with_nesting(tmp_path: Path) -> None:
+    body = "{{#if price}}{{#if price>1}}big{{else}}small{{#endif}}{{#endif}}"
+    lib = _lib(tmp_path, p=("name: p\n" + _VARS, body))
+    assert lib.render("p") == ""
+    assert lib.render("p", variables={"price": 5}) == "big"
+
+
+def test_x10_unrendered_branch_not_evaluated(tmp_path: Path) -> None:
+    body = "{{#if a}}{{#if price>1}}x{{#endif}}{{else}}no{{#endif}}"
+    lib = _lib(tmp_path, p=("name: p\n" + _VARS, body))
+    assert lib.render("p") == "no"
+
+
+def test_x12_line_rules_apply_to_expressions(tmp_path: Path) -> None:
+    body = "A\n{{#if price>5}}P{{#endif}}\n{{#if #or[a b]}}\nAB\n{{#endif}}\nB"
+    lib = _lib(tmp_path, p=("name: p\n" + _VARS, body))
+    assert lib.render("p", variables={"price": 1}) == "A\nB"
+    assert lib.render("p", variables={"price": 9, "a": 1}) == "A\nP\nAB\nB"
+
+
+# === 9. Retrieval API ========================================================
 
 
 def test_a1_prompt_library_cached_per_subdir() -> None:
@@ -720,7 +940,7 @@ def test_a7_bundled_templates_valid() -> None:
     assert "Cite the source" in out
 
 
-# === 9. Errors ===============================================================
+# === 10. Errors ===============================================================
 
 
 def test_e2_to_e4_are_value_errors() -> None:
