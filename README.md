@@ -14,4 +14,14 @@ uv run uvicorn equityresearch.api.app:app --reload
 uv run pytest
 ```
 
-`uv run cli.py --help` lists all CLI commands. Frontend lives in `frontend/`.
+`uv run cli.py --help` lists all CLI commands.
+
+### Frontend
+
+```bash
+cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /api → :8000
+```
+
+Frontend build using React + TypeScript
+
+See `frontend/README.md`.

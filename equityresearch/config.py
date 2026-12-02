@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     qdrant_api_key: SecretStr | None = None
     qdrant_collection: str = "equity_documents"
 
-    llm_provider: str = "deepseek"
+    llm_provider: str = "openrouter"
     llm_model: str = "deepseek-v4-flash"
     llm_api_key: SecretStr | None = None
     llm_temperature: float = 0.0
