@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from deepagents import create_deep_agent
 from langchain_core.messages import AIMessageChunk
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langfuse import propagate_attributes
 
 from equityresearch.llm.chat import get_chat_model
 from equityresearch.memory import HistoryMessage, thread_config, visible_turns
@@ -19,7 +20,7 @@ CHAT_PROMPT = "chat-system"
 
 
 def _build_agent(
-    checkpointer: BaseCheckpointSaver[Any], user_context: UserContext | None = None
+        checkpointer: BaseCheckpointSaver[Any], user_context: UserContext | None = None
 ) -> Any:
     return create_deep_agent(
         model=get_chat_model(),
@@ -40,10 +41,10 @@ def _system_prompt(context: UserContext) -> str:
 
 
 async def call_agent(
-    message: str,
-    thread_id: UUID,
-    checkpointer: BaseCheckpointSaver[Any],
-    user_context: UserContext | None = None,
+        message: str,
+        thread_id: UUID,
+        checkpointer: BaseCheckpointSaver[Any],
+        user_context: UserContext | None = None,
 ) -> AsyncIterator[str]:
     """Sends one user message and streams the reply as text chunks.
 
@@ -59,22 +60,25 @@ async def call_agent(
         Pieces of the assistant's reply, in order.
     """
     agent = _build_agent(checkpointer, user_context)
-    async for chunk, metadata in agent.astream(
-        {"messages": [{"role": "user", "content": message}]},
-        config=thread_config(thread_id),
-        stream_mode="messages",
-    ):
-        if (
-            isinstance(chunk, AIMessageChunk)
-            and isinstance(metadata, dict)
-            and metadata.get("langgraph_node") == "model"
-            and chunk.text
+    with propagate_attributes(
+            user_id=str(thread_id),
+            tags=["dev"]):
+        async for chunk, metadata in agent.astream(
+                {"messages": [{"role": "user", "content": message}]},
+                config=thread_config(thread_id),
+                stream_mode="messages",
         ):
-            yield chunk.text
+            if (
+                    isinstance(chunk, AIMessageChunk)
+                    and isinstance(metadata, dict)
+                    and metadata.get("langgraph_node") == "model"
+                    and chunk.text
+            ):
+                yield chunk.text
 
 
 async def chat_history(
-    thread_id: UUID, checkpointer: BaseCheckpointSaver[Any]
+        thread_id: UUID, checkpointer: BaseCheckpointSaver[Any]
 ) -> list[HistoryMessage]:
     """Returns a conversation's visible turns, oldest first.
 

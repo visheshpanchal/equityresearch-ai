@@ -2,8 +2,9 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Any, Self
 
-from pydantic import SecretStr
+from pydantic import SecretStr, model_validator, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -45,6 +46,20 @@ class Settings(BaseSettings):
     data_dir: Path = ROOT_DIR / "data"
     evals_dir: Path = ROOT_DIR / "evals"
 
+    # Langfuse config
+    tracing: bool = False
+    langfuse_public_key: SecretStr | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_callback_url: str | None = None
+
+    @model_validator(mode="after")
+    def validate_langfuse(self, value: Any) -> Self:
+        if self.tracing:
+            if self.langfuse_public_key is None or self.langfuse_secret_key is None \
+                or self.langfuse_callback_url is None:
+                raise ValidationError(f"Required {self.langfuse_public_key} and {self.langfuse_secret_key} are not set")
+
+        return self
 
 @lru_cache
 def get_settings() -> Settings:

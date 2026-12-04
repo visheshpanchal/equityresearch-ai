@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from equityresearch import __version__
 from equityresearch.api.routers import  chats, health, projects
 from equityresearch.memory import open_checkpointer
-
+from equityresearch.api.prechecks import setup
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -20,6 +20,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     """Builds the FastAPI app."""
+    setup()
+
     app = FastAPI(title="EquityResearch AI", version=__version__, lifespan=lifespan)
     app.include_router(health.router)
     app.include_router(chats.router)
